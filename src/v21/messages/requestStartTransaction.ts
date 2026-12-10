@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import { z } from "zod";
+import { logger } from "../../logger";
 import { type OcppCall, OcppIncoming } from "../../ocppMessage";
 import type { VCP } from "../../vcp";
 import {
@@ -34,9 +35,38 @@ class RequestStartTransactionOcppIncoming extends OcppIncoming<
     vcp: VCP,
     call: OcppCall<z.infer<RequestStartTransactionReqType>>,
   ): Promise<void> => {
-    const transactionId = uuidv4();
     const transactionEvseId = call.payload.evseId ?? 1;
     const transactionConnectorId = 1;
+
+    // Check if a transaction is already running on this connector
+    if (
+      !vcp.transactionManager.canStartNewTransaction(transactionConnectorId)
+    ) {
+      vcp.respond(
+        this.response(call, {
+          status: "Rejected",
+        }),
+      );
+      return;
+    }
+
+    if (vcp.takeRemoteStartRejection()) {
+      logger.info(
+        `RequestStartTransaction rejected on EVSE ${transactionEvseId} as armed through the admin API`,
+      );
+      vcp.respond(this.response(call, { status: "Rejected" }));
+      return;
+    }
+
+    if (vcp.takeRemoteStartWithoutTransaction()) {
+      logger.info(
+        `RequestStartTransaction accepted on EVSE ${transactionEvseId} without starting a transaction`,
+      );
+      vcp.respond(this.response(call, { status: "Accepted" }));
+      return;
+    }
+
+    const transactionId = uuidv4();
     vcp.transactionManager.startTransaction(vcp, {
       transactionId: transactionId,
       idTag: call.payload.idToken.idToken,
@@ -61,10 +91,10 @@ class RequestStartTransactionOcppIncoming extends OcppIncoming<
                 timestamp: new Date().toISOString(),
                 sampledValue: [
                   {
-                    value: transactionStatus.meterValue / 1000,
+                    value: transactionStatus.meterValue,
                     measurand: "Energy.Active.Import.Register",
                     unitOfMeasure: {
-                      unit: "kWh",
+                      unit: "Wh",
                     },
                   },
                 ],
@@ -110,7 +140,7 @@ class RequestStartTransactionOcppIncoming extends OcppIncoming<
                 value: 0,
                 measurand: "Energy.Active.Import.Register",
                 unitOfMeasure: {
-                  unit: "kWh",
+                  unit: "Wh",
                 },
               },
             ],

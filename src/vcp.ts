@@ -1,7 +1,6 @@
 import * as util from "node:util";
-import { WebSocket } from "ws";
 
-import { serve } from "@hono/node-server";
+import { serve, type ServerType } from "@hono/node-server";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -13,8 +12,11 @@ import {
   resolveMessageHandler,
 } from "./ocppMessageHandler";
 import { ocppOutbox } from "./ocppOutbox";
-import { type OcppVersion, toProtocolVersion } from "./ocppVersion";
+import { OcppVersion, toProtocolVersion } from "./ocppVersion";
+import type { Ocpp12Namespace } from "./soap/ocpp12Schema";
+import { SoapTransport } from "./soap/soapTransport";
 import {
+  getOcppOutgoingMessages,
   validateOcppIncomingRequest,
   validateOcppIncomingResponse,
   validateOcppOutgoingRequest,
@@ -22,13 +24,37 @@ import {
 } from "./schemaValidator";
 import { TransactionManager } from "./transactionManager";
 import { heartbeatOcppMessage } from "./v16/messages/heartbeat";
+import { close } from "./close";
+import type { OcppTransport } from "./transport/ocppTransport";
+import { WsJsonTransport } from "./transport/wsJsonTransport";
 
-interface VCPOptions {
+export interface VCPHooks {
+  onClose?: (code?: number, reason?: string) => void;
+  onError?: (error: Error) => void;
+  // biome-ignore lint/suspicious/noExplicitAny: ocpp types
+  onSend?: (call: OcppCall<any>) => void;
+  // biome-ignore lint/suspicious/noExplicitAny: ocpp types
+  onCallResult?: (call: OcppCall<any>, result: OcppCallResult<any>) => void;
+  // biome-ignore lint/suspicious/noExplicitAny: ocpp types
+  onCallError?: (error: OcppCallError<any>) => void;
+}
+
+export interface VCPOptions {
   ocppVersion: OcppVersion;
   endpoint: string;
   chargePointId: string;
   basicAuthPassword?: string;
   adminPort?: number;
+  /** OCPP 1.2 only: `endpoint` is then the CentralSystemService URL. */
+  soap?: {
+    namespace: Ocpp12Namespace;
+    /** Port of the VCP's own ChargePointService. */
+    serverPort: number;
+    /** ChargePointService URL the central system can reach (wsa:From). */
+    advertisedUrl: string;
+  };
+  /** For a process that embeds the VCP: it observes the connection instead of the VCP exiting. */
+  hooks?: VCPHooks;
 }
 
 interface LogEntry {
@@ -40,12 +66,19 @@ interface LogEntry {
 }
 
 export class VCP {
-  private ws?: WebSocket;
+  private transport?: OcppTransport;
+  private adminServer?: ServerType;
   private messageHandler: OcppMessageHandler;
+  private heartbeatIntervalId?: ReturnType<typeof setInterval>;
 
   private isFinishing = false;
 
+  private postMessageActions: Record<string, () => void | Promise<void>> = {};
+
   transactionManager = new TransactionManager();
+
+  private acceptNextRemoteStartWithoutTransaction = false;
+  private rejectNextRemoteStart = false;
 
   constructor(private vcpOptions: VCPOptions) {
     this.messageHandler = resolveMessageHandler(vcpOptions.ocppVersion);
@@ -63,117 +96,192 @@ export class VCP {
         ),
         (c) => {
           const validated = c.req.valid("json");
-          this.send(call(validated.action, validated.payload));
+          try {
+            this.send(call(validated.action, validated.payload));
+          } catch (error) {
+            logger.error(
+              `Admin command ${validated.action} not sent: ${String(error)}`,
+            );
+            return c.text(`Not sent: ${String(error)}`, 503);
+          }
           return c.text("OK");
         },
       );
-      serve({
+      adminApi.post("/remote-start/accept-without-transaction", (c) => {
+        this.acceptNextRemoteStartWithoutTransaction = true;
+        logger.info(
+          "The next remote start will be accepted without starting a transaction",
+        );
+        return c.text("OK");
+      });
+      adminApi.delete("/remote-start/accept-without-transaction", (c) => {
+        logger.info(
+          `Remote start without transaction disarmed (was ${this.acceptNextRemoteStartWithoutTransaction ? "armed" : "not armed"})`,
+        );
+        this.acceptNextRemoteStartWithoutTransaction = false;
+        return c.text("OK");
+      });
+      adminApi.post("/remote-start/reject", (c) => {
+        this.rejectNextRemoteStart = true;
+        logger.info("The next remote start will be rejected");
+        return c.text("OK");
+      });
+      adminApi.delete("/remote-start/reject", (c) => {
+        logger.info(
+          `Remote start rejection disarmed (was ${this.rejectNextRemoteStart ? "armed" : "not armed"})`,
+        );
+        this.rejectNextRemoteStart = false;
+        return c.text("OK");
+      });
+      this.adminServer = serve({
         fetch: adminApi.fetch,
         port: vcpOptions.adminPort,
       });
     }
   }
 
+  /**
+   * True once after the admin API armed it: the caller answers the remote start `Rejected`, as a station that
+   * refuses it for a reason of its own (e.g. a fault or a local lock).
+   */
+  takeRemoteStartRejection(): boolean {
+    const armed = this.rejectNextRemoteStart;
+    this.rejectNextRemoteStart = false;
+    return armed;
+  }
+
+  /**
+   * True once after the admin API armed it: the caller accepts the remote start but never starts the
+   * transaction, like a station whose driver does not plug in.
+   */
+  takeRemoteStartWithoutTransaction(): boolean {
+    const armed = this.acceptNextRemoteStartWithoutTransaction;
+    this.acceptNextRemoteStartWithoutTransaction = false;
+    return armed;
+  }
+
   async connect(): Promise<void> {
     logger.info(`Connecting... | ${util.inspect(this.vcpOptions)}`);
     this.isFinishing = false;
-    return new Promise((resolve) => {
-      const websocketUrl = `${this.vcpOptions.endpoint}/${this.vcpOptions.chargePointId}`;
-      const protocol = toProtocolVersion(this.vcpOptions.ocppVersion);
-      this.ws = new WebSocket(websocketUrl, [protocol], {
-        rejectUnauthorized: false,
-        followRedirects: true,
-        headers: {
-          ...(this.vcpOptions.basicAuthPassword && {
-            Authorization: `Basic ${Buffer.from(
-              `${this.vcpOptions.chargePointId}:${this.vcpOptions.basicAuthPassword}`,
-            ).toString("base64")}`,
-          }),
-        },
-      });
+    this.transport = this.createTransport();
+    return this.transport.connect({
+      onCall: (ocppCall) => this._onCall(ocppCall),
+      onCallResult: (messageId, payload) =>
+        this._onCallResult(messageId, payload),
+      onCallError: (error) => {
+        this.vcpOptions.hooks?.onCallError?.(error);
+        this.messageHandler.handleCallError(this, error);
+      },
+      onClose: (code, reason) => this._onClose(code, reason),
+      onError: (error) => {
+        if (this.vcpOptions.hooks?.onError) {
+          this.vcpOptions.hooks.onError(error);
+          return;
+        }
+        close(this);
+      },
+    });
+  }
 
-      this.ws.on("open", () => resolve());
-      this.ws.on("message", (message: string) => this._onMessage(message));
-      this.ws.on("ping", () => {
-        logger.info("Received PING");
+  private createTransport(): OcppTransport {
+    const { ocppVersion, endpoint, chargePointId, soap } = this.vcpOptions;
+    if (ocppVersion === OcppVersion.OCPP_1_2) {
+      if (!soap) {
+        throw new Error("OCPP 1.2 needs the soap options");
+      }
+      return new SoapTransport({
+        centralSystemUrl: endpoint,
+        chargePointId,
+        ...soap,
       });
-      this.ws.on("pong", () => {
-        logger.info("Received PONG");
-      });
-      this.ws.on("close", (code: number, reason: string) =>
-        this._onClose(code, reason),
-      );
+    }
+    return new WsJsonTransport({
+      endpoint,
+      chargePointId,
+      protocol: toProtocolVersion(ocppVersion),
+      basicAuthPassword: this.vcpOptions.basicAuthPassword,
     });
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: ocpp types
   send(ocppCall: OcppCall<any>) {
-    if (!this.ws) {
-      throw new Error("Websocket not initialized. Call connect() first");
-    }
-    ocppOutbox.enqueue(ocppCall);
-    const jsonMessage = JSON.stringify([
-      2,
-      ocppCall.messageId,
-      ocppCall.action,
-      ocppCall.payload,
-    ]);
-    logger.info(`Sending message ➡️  ${jsonMessage}`);
-    validateOcppOutgoingRequest(
-      this.vcpOptions.ocppVersion,
-      ocppCall.action,
-      JSON.parse(JSON.stringify(ocppCall.payload)),
+    const transport = this.connectedTransport();
+    // Applied before enqueueing so the outbox holds exactly what went out on
+    // the wire - resHandlers read the payload back from there.
+    const beforeSend = getOcppOutgoingMessages(this.vcpOptions.ocppVersion)[
+      ocppCall.action
+    ]?.beforeSend;
+    const resolvedCall = beforeSend
+      ? { ...ocppCall, payload: beforeSend(this, ocppCall.payload) }
+      : ocppCall;
+    ocppOutbox.enqueue(resolvedCall);
+    this.vcpOptions.hooks?.onSend?.(resolvedCall);
+    transport.sendCall(resolvedCall, () =>
+      validateOcppOutgoingRequest(
+        this.vcpOptions.ocppVersion,
+        resolvedCall.action,
+        JSON.parse(JSON.stringify(resolvedCall.payload)),
+      ),
     );
-    this.ws.send(jsonMessage);
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: ocpp types
   respond(result: OcppCallResult<any>) {
-    if (!this.ws) {
-      throw new Error("Websocket not initialized. Call connect() first");
-    }
-    const jsonMessage = JSON.stringify([3, result.messageId, result.payload]);
-    logger.info(`Responding with ➡️  ${jsonMessage}`);
-    validateOcppIncomingResponse(
-      this.vcpOptions.ocppVersion,
+    const transport = this.connectedTransport();
+    transport.sendCallResult(
+      result.messageId,
       result.action,
-      JSON.parse(JSON.stringify(result.payload)),
+      result.payload,
+      () =>
+        validateOcppIncomingResponse(
+          this.vcpOptions.ocppVersion,
+          result.action,
+          JSON.parse(JSON.stringify(result.payload)),
+        ),
     );
-    this.ws.send(jsonMessage);
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: ocpp types
   respondError(error: OcppCallError<any>) {
-    if (!this.ws) {
-      throw new Error("Websocket not initialized. Call connect() first");
+    this.connectedTransport().sendCallError(error);
+  }
+
+  /** Drops the connection the way a lost network would: no closing handshake where the transport can avoid one. */
+  dropConnection() {
+    if (this.transport?.drop) {
+      this.transport.drop();
+    } else {
+      this.transport?.close();
     }
-    const jsonMessage = JSON.stringify([
-      4,
-      error.messageId,
-      error.errorCode,
-      error.errorDescription,
-      error.errorDetails,
-    ]);
-    logger.info(`Responding with ➡️  ${jsonMessage}`);
-    this.ws.send(jsonMessage);
   }
 
   configureHeartbeat(interval: number) {
-    setInterval(() => {
+    if (this.heartbeatIntervalId) {
+      clearInterval(this.heartbeatIntervalId);
+    }
+    this.heartbeatIntervalId = setInterval(() => {
       this.send(heartbeatOcppMessage.request({}));
     }, interval);
   }
 
   close() {
-    if (!this.ws) {
+    if (!this.transport) {
       throw new Error(
         "Trying to close a Websocket that was not opened. Call connect() first",
       );
     }
     this.isFinishing = true;
-    this.ws.close();
-    this.ws = undefined;
-    process.exit(1);
+    this.transactionManager.stopAllTransactions();
+    if (this.heartbeatIntervalId) {
+      clearInterval(this.heartbeatIntervalId);
+      this.heartbeatIntervalId = undefined;
+    }
+    this.transport.close();
+    this.transport = undefined;
+    if (this.adminServer) {
+      this.adminServer.close();
+      this.adminServer = undefined;
+    }
   }
 
   async getDiagnosticData(): Promise<LogEntry[]> {
@@ -219,43 +327,47 @@ export class VCP {
     }
   }
 
-  private _onMessage(message: string) {
-    logger.info(`Receive message ⬅️  ${message}`);
-    const data = JSON.parse(message);
-    const [type, ...rest] = data;
-    if (type === 2) {
-      const [messageId, action, payload] = rest;
-      validateOcppIncomingRequest(this.vcpOptions.ocppVersion, action, payload);
-      this.messageHandler.handleCall(this, { messageId, action, payload });
-    } else if (type === 3) {
-      const [messageId, payload] = rest;
-      const enqueuedCall = ocppOutbox.get(messageId);
-      if (!enqueuedCall) {
-        throw new Error(
-          `Received CallResult for unknown messageId=${messageId}`,
-        );
-      }
-      validateOcppOutgoingResponse(
-        this.vcpOptions.ocppVersion,
-        enqueuedCall.action,
-        payload,
-      );
-      this.messageHandler.handleCallResult(this, enqueuedCall, {
-        messageId,
-        payload,
-        action: enqueuedCall.action,
-      });
-    } else if (type === 4) {
-      const [messageId, errorCode, errorDescription, errorDetails] = rest;
-      this.messageHandler.handleCallError(this, {
-        messageId,
-        errorCode,
-        errorDescription,
-        errorDetails,
-      });
-    } else {
-      throw new Error(`Unrecognized message type ${type}`);
+  async postMessageAction(
+    action: string,
+    callback: () => void | Promise<void>,
+  ) {
+    this.postMessageActions[action] = callback;
+  }
+
+  private connectedTransport(): OcppTransport {
+    if (!this.transport) {
+      throw new Error("Websocket not initialized. Call connect() first");
     }
+    return this.transport;
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: ocpp types
+  private _onCall({ messageId, action, payload }: OcppCall<any>) {
+    validateOcppIncomingRequest(this.vcpOptions.ocppVersion, action, payload);
+    this.messageHandler.handleCall(this, { messageId, action, payload });
+    if (this.postMessageActions[action]) {
+      logger.info(`Executing postMessageAction for ${action}`);
+      this.postMessageActions[action]();
+    }
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: ocpp types
+  private _onCallResult(messageId: string, payload: any) {
+    const enqueuedCall = ocppOutbox.get(messageId);
+    if (!enqueuedCall) {
+      if (process.env.CONTINUE_ON_UNKNOWN_MESSAGE_ID) {
+        return;
+      }
+      throw new Error(`Received CallResult for unknown messageId=${messageId}`);
+    }
+    validateOcppOutgoingResponse(
+      this.vcpOptions.ocppVersion,
+      enqueuedCall.action,
+      payload,
+    );
+    const result = { messageId, payload, action: enqueuedCall.action };
+    this.vcpOptions.hooks?.onCallResult?.(enqueuedCall, result);
+    this.messageHandler.handleCallResult(this, enqueuedCall, result);
   }
 
   private _onClose(code: number, reason: string) {
@@ -263,6 +375,10 @@ export class VCP {
       return;
     }
     logger.info(`Connection closed. code=${code}, reason=${reason}`);
-    process.exit();
+    if (this.vcpOptions.hooks?.onClose) {
+      this.vcpOptions.hooks.onClose(code, reason);
+      return;
+    }
+    close(this);
   }
 }
