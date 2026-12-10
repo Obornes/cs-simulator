@@ -35,7 +35,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Fast (Specific Version)
-        run: curl -fsSL https://raw.githubusercontent.com/Obornes/install-fast/main/install_fast_linux.sh | bash -s $FAST_VERSION
+        # install-fast is an internal repository: the raw.githubusercontent.com URL answers 404 without a token.
+        # `shell: bash` enables pipefail so a failed download fails this step instead of the next one.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TOKEN_FAST_FOR_GITHUB_ACTIONS }}
+        run: |
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            https://api.github.com/repos/Obornes/install-fast/contents/install_fast_linux.sh \
+            | bash -s $FAST_VERSION
 
       - name: Create Fast folder
         run: |
@@ -84,7 +94,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Fast (Specific Version)
-        run: curl -fsSL https://raw.githubusercontent.com/Obornes/install-fast/main/install_fast_linux.sh | bash -s $FAST_VERSION
+        # install-fast is an internal repository: the raw.githubusercontent.com URL answers 404 without a token.
+        # `shell: bash` enables pipefail so a failed download fails this step instead of the next one.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TOKEN_FAST_FOR_GITHUB_ACTIONS }}
+        run: |
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            https://api.github.com/repos/Obornes/install-fast/contents/install_fast_linux.sh \
+            | bash -s $FAST_VERSION
 
       - name: Create Fast folder
         run: |
